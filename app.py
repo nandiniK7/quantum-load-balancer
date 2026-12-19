@@ -1,12 +1,15 @@
 from flask import Flask, render_template, jsonify
 import random
 import time
+from collections import deque
+from threading import RLock
 
 app = Flask(__name__)
 
-request_times = []
-logs = []
-request_queue = []
+request_times = deque(maxlen=10)
+logs = deque(maxlen=200)
+request_queue = deque(maxlen=1000)
+state_lock = RLock()
 
 servers = [
     {"id": "Server1", "type": "AWS (High Performance)", "capacity": 120, "requests": 0, "status": "active"},
@@ -16,6 +19,10 @@ servers = [
     {"id": "Server5", "type": "Edge (Low Power)", "capacity": 70, "requests": 0, "status": "active"},
     {"id": "Server6", "type": "Edge (Low Power)", "capacity": 60, "requests": 0, "status": "active"}
 ]
+
+# A fresh deployment must provide numeric metrics before the first request.
+for server in servers:
+    server.update(load=0, response_time=0)
 
 @app.route("/")
 def home():
@@ -83,51 +90,54 @@ def route_request(server):
 
 @app.route("/request")
 def handle_request():
-    metrics = get_metrics()
-    best_server = optimize_server(metrics)
+    with state_lock:
+        metrics = get_metrics()
+        best_server = optimize_server(metrics)
 
-    if best_server is None:
-        request_queue.append({"time": time.time()})
-        return {"message": "All servers busy ❌ Request added to queue ⏳"}
+        if best_server is None:
+            request_queue.append({"time": time.time()})
+            return {"message": "All servers busy ❌ Request added to queue ⏳"}
 
-    best_server["requests"] += 1
+        best_server["requests"] += 1
 
-    logs.append({
-        "server": best_server["id"],
-        "load": best_server["load"],
-        "requests": best_server["requests"]
-    })
+        logs.append({
+            "server": best_server["id"],
+            "load": best_server["load"],
+            "requests": best_server["requests"]
+        })
 
-    request_times.append(time.time())
-    if len(request_times) > 10:
-        request_times.pop(0)
+        request_times.append(time.monotonic())
 
-    if request_queue:
-        request_queue.pop(0)
+        if request_queue:
+            request_queue.popleft()
 
-    return jsonify(route_request(best_server))
+        return jsonify(route_request(best_server))
 
 @app.route("/servers")
 def show_servers():
-    return jsonify(servers)
+    with state_lock:
+        return jsonify(servers)
 
 @app.route("/logs")
 def show_logs():
-    return jsonify(logs)
+    with state_lock:
+        return jsonify(list(logs))
 
 @app.route("/queue")
 def get_queue():
-    return {"queue_size": len(request_queue)}
+    with state_lock:
+        return {"queue_size": len(request_queue)}
 
 @app.route("/throughput")
 def get_throughput():
-    if len(request_times) < 2:
-        return {"throughput": 0}
+    with state_lock:
+        if len(request_times) < 2:
+            return {"throughput": 0}
 
-    duration = request_times[-1] - request_times[0]
-    throughput = len(request_times) / duration if duration > 0 else 0
+        duration = request_times[-1] - request_times[0]
+        throughput = (len(request_times) - 1) / duration if duration > 0 else 0
 
-    return {"throughput": round(throughput, 2)}
+        return {"throughput": round(throughput, 2)}
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=False)
